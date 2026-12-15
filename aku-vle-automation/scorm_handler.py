@@ -13,7 +13,17 @@ from config import Config, load_config
 from login import raise_if_login_page
 from modules import activity_page_completion
 from progress import ProgressStore
-from scorm_quiz import CLICK_SUBMIT_JS, FIND_RADIO_JS, READ_SLIDE_JS, merge_wrapped_options, pick_best_option
+from scorm_quiz import (
+    CLICK_ANSWER_JS,
+    CLICK_SUBMIT_JS,
+    EXTRACT_QUESTION_JS,
+    FIND_RADIO_JS,
+    READ_SLIDE_JS,
+    filter_quiz_options,
+    merge_wrapped_options,
+    parse_quiz_screen,
+    pick_best_option,
+)
 from video_handler import LIST_JS, PLAY_JS, _click_play, _play_one
 
 logger = logging.getLogger("aku")
@@ -166,13 +176,19 @@ SMART_PROCEED_JS = r"""
   const steps = [
     [/^continue$/i, 0],
     [/^next(\\s*page)?\\s*[›>»]?$/i, 1],
-    [/^(start|begin|proceed|enter|got it)$/i, 2],
-    [/^try again$/i, 3],
-    [/^next slide$/i, 4],
+    [/^keep going!?$/i, 2],
+    [/^skip to lesson$/i, 3],
+    [/^start quiz$/i, 4],
+    [/^(start|begin|proceed|enter|got it)$/i, 5],
+    [/^try again$/i, 6],
+    [/^next slide$/i, 7],
+    [/^submit$/i, 8],
+    [/^ok$/i, 9],
+    [/^finish$/i, 10],
   ];
   let best = null;
   const nodes = document.querySelectorAll(
-    "button, a, [role='button'], input[type='button'], input[type='submit'], .btn, [class*='continue' i], [class*='next' i]"
+    "button, a, [role='button'], input[type='button'], input[type='submit'], .btn, [class*='continue' i], [class*='next' i], [class*='quiz' i], div, span, p"
   );
   for (const el of nodes) {
     const raw = (el.innerText || el.value || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
@@ -188,12 +204,15 @@ SMART_PROCEED_JS = r"""
     if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 40 || rect.height < 12) continue;
-  const maxHeight = rank <= 1 ? 200 : 96;
+  const maxHeight = rank <= 4 ? 220 : 96;
     if (rect.height > maxHeight) continue;
     const style = getComputedStyle(el);
     if (style.visibility === "hidden" || style.display === "none") continue;
     if (parseFloat(style.opacity || "1") < 0.3) continue;
     if (style.pointerEvents === "none") continue;
+    const cursor = style.cursor || "";
+    const clickable = /button|a|input/i.test(el.tagName) || el.getAttribute("role") === "button" || /pointer/.test(cursor);
+    if (!clickable && rank > 4) continue;
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
     const centerBias = Math.abs(cx - window.innerWidth / 2) / Math.max(window.innerWidth, 1);
@@ -204,6 +223,85 @@ SMART_PROCEED_JS = r"""
   }
   if (!best) return null;
   return best;
+}
+"""
+
+SMART_CLICK_PROCEED_JS = r"""
+() => {
+  const blocked = /complete the content|before moving on|previous|\\bprev\\b|restart|exit activity|exit course|^menu$|submit all/i;
+  const steps = [
+    [/^continue$/i, 0],
+    [/^next(\\s*page)?\\s*[›>»]?$/i, 1],
+    [/^keep going!?$/i, 2],
+    [/^skip to lesson$/i, 3],
+    [/^start quiz$/i, 4],
+    [/^(start|begin|proceed|enter|got it)$/i, 5],
+    [/^try again$/i, 6],
+    [/^submit$/i, 7],
+    [/^ok$/i, 8],
+  ];
+  let best = null;
+  let bestEl = null;
+  const nodes = document.querySelectorAll(
+    "button, a, [role='button'], input[type='button'], input[type='submit'], .btn, div, span, p"
+  );
+  for (const el of nodes) {
+    const raw = (el.innerText || el.value || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
+    if (!raw || raw.length > 48 || blocked.test(raw)) continue;
+    let rank = -1;
+    for (const [re, r] of steps) {
+      if (re.test(raw)) {
+        rank = r;
+        break;
+      }
+    }
+    if (rank < 0) continue;
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 12) continue;
+    const maxHeight = rank <= 4 ? 220 : 96;
+    if (rect.height > maxHeight) continue;
+    const style = getComputedStyle(el);
+    if (style.visibility === "hidden" || style.display === "none") continue;
+    if (parseFloat(style.opacity || "1") < 0.3) continue;
+    const cursor = style.cursor || "";
+    const clickable = /button|a|input/i.test(el.tagName) || el.getAttribute("role") === "button" || /pointer/.test(cursor);
+    if (!clickable && rank > 4) continue;
+    const cx = rect.left + rect.width / 2;
+    const centerBias = Math.abs(cx - window.innerWidth / 2) / Math.max(window.innerWidth, 1);
+    const score = rank * 1000 + centerBias * 150;
+    if (!best || score < best.score) {
+      best = { score, label: raw.slice(0, 40) };
+      bestEl = el;
+    }
+  }
+  if (!bestEl) return null;
+  bestEl.click();
+  return { label: best.label };
+}
+"""
+
+ANY_FORWARD_JS = r"""
+() => {
+  const blocked = /previous|\\bprev\\b|exit activity|exit course|restart|^menu$/i;
+  const needles = [
+    "keep going", "continue", "skip to lesson", "start quiz", "take quiz", "next",
+    "proceed", "got it", "begin", "submit", "finish", "ok"
+  ];
+  for (const el of document.querySelectorAll("button, a, [role='button'], input, .btn, div, span, p, li")) {
+    const raw = (el.innerText || el.value || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
+    if (!raw || raw.length > 64 || blocked.test(raw)) continue;
+    const low = raw.toLowerCase();
+    if (!needles.some((n) => low === n || low.includes(n))) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 28 || rect.height < 10) continue;
+    const style = getComputedStyle(el);
+    if (style.visibility === "hidden" || style.display === "none") continue;
+    if (parseFloat(style.opacity || "1") < 0.25) continue;
+  el.click();
+    return { label: raw.slice(0, 48) };
+  }
+  return null;
 }
 """
 
@@ -334,6 +432,9 @@ def handle(
     last_wait_log = 0.0
     rejected: set[str] = set()
     last_answer = ""
+    last_slide_fp = ""
+    same_slide_stuck = 0
+    last_heartbeat = 0.0
 
     while time.time() < deadline:
         if _scorm_passed(page):
@@ -344,10 +445,14 @@ def handle(
                 "activity_type": "scorm",
             }
 
-        targets = lesson_frames(page)
+        if "/mod/scorm/view.php" in (page.url or "").lower():
+            _launch_player(page)
+            page.wait_for_timeout(800)
+
+        targets = _ordered_lesson_frames(page)
         if not targets:
             page.wait_for_timeout(1000)
-            targets = lesson_frames(page)
+            targets = _ordered_lesson_frames(page)
 
         if _click_lesson_exit(page, targets):
             logger.info("SCORM clicked Exit")
@@ -387,9 +492,25 @@ def handle(
             rejected.add(last_answer)
             logger.info("That answer was wrong. Will not pick it again: %s", last_answer[:120])
             last_answer = ""
+        if result_frame is not None:
+            advanced = _try_proceed_smart(targets) or _try_advance_storyline(targets)
+            if not advanced:
+                for frame in targets:
+                    try:
+                        cont = frame.get_by_text(re.compile(r"continue|next|keep going", re.I))
+                        if cont.count() and cont.first.is_visible():
+                            cont.first.click(timeout=3000)
+                            advanced = "Continue"
+                            break
+                    except Exception:
+                        pass
+            if advanced:
+                print(f"  after feedback: {advanced}", flush=True)
+                page.wait_for_timeout(int(step_s * 1000))
+                continue
 
-        quiz_frame = None if result_frame is not None else _frame_with_quiz(targets)
-        if quiz_frame is not None:
+        quiz_frame = _frame_with_quiz(targets)
+        if quiz_frame is not None and result_frame is None:
             chosen = _try_answer_quiz(quiz_frame, materials, cfg, rejected)
             if chosen:
                 last_answer = chosen
@@ -398,17 +519,44 @@ def handle(
                 same_slide_rounds = 0
                 page.wait_for_timeout(int(step_s * 1000))
                 continue
+            did_something = True
+            page.wait_for_timeout(int(step_s * 1000))
+            continue
+
+        slide_fp = _frame_fingerprint(targets[0]) if targets else ""
+        if slide_fp and slide_fp == last_slide_fp:
+            same_slide_stuck += 1
+        else:
+            same_slide_stuck = 0
+            last_slide_fp = slide_fp
 
         pending_media = _any_media_pending(page, targets)
-        if pending_media:
+        proceed_ready = False if _quiz_in_progress(targets) else _proceed_visible(targets)
+        if pending_media and same_slide_stuck < 4:
             for frame in targets:
-                if _wait_media_in_frame(frame, cfg, deadline):
+                if _tick_media_in_frame(frame, cfg):
                     did_something = True
                     idle_seconds = 0
                     same_slide_rounds = 0
             pending_media = _any_media_pending(page, targets)
+        elif pending_media and same_slide_stuck >= 4:
+            pending_media = False
+            print("  media loop detected — trying proceed anyway", flush=True)
 
-        ready_for_next = not pending_media
+        now = time.time()
+        if now - last_heartbeat >= 25:
+            lesson = ""
+            try:
+                lesson = (targets[0].locator("body").inner_text(timeout=1500) or "")[:120].replace("\n", " ")
+            except Exception:
+                pass
+            print(
+                f"  SCORM active… media_pending={pending_media} proceed_on_screen={proceed_ready} | {lesson}",
+                flush=True,
+            )
+            last_heartbeat = now
+
+        ready_for_next = proceed_ready or (not pending_media) or same_slide_stuck >= 4
 
         if ready_for_next and time.time() - last_next_at >= 0.8:
             advanced = _try_proceed_smart(targets)
@@ -613,7 +761,28 @@ def _frame_with_quiz(frames: list[Frame]) -> Frame | None:
         data = _read_slide(frame)
         if data and data.get("kind") == "quiz" and len(data.get("options") or []) >= 2:
             return frame
+    for frame in frames:
+        try:
+            ext = frame.evaluate(EXTRACT_QUESTION_JS) or {}
+        except Exception:
+            ext = {}
+        opts = ext.get("options") or []
+        if len(opts) >= 2 and (ext.get("question") or ext.get("hasSubmit")):
+            return frame
+        try:
+            text = frame.locator("body").inner_text(timeout=2500)
+        except Exception:
+            continue
+        if re.search(r"(quiz\s*\d+|question\s*\d+\s*/\s*\d+)", text, re.I):
+            if parse_quiz_screen(text):
+                return frame
+            if len(opts) >= 2 and re.search(r"\bsubmit\b", text, re.I):
+                return frame
     return None
+
+
+def _quiz_in_progress(frames: list[Frame]) -> bool:
+    return _frame_with_quiz(frames) is not None
 
 
 def _invalid_dialog(text: str) -> bool:
@@ -653,6 +822,36 @@ def _click_storyline_radio(frame: Frame, option_text: str) -> bool:
     return True
 
 
+def _collect_quiz_state(frame: Frame) -> tuple[str, list[str], list[dict]]:
+    data = _read_slide(frame) or {}
+    question = str(data.get("question") or "")
+    texts = merge_wrapped_options(list(data.get("options") or []))
+    meta: list[dict] = []
+    if len(texts) < 2:
+        try:
+            ext = frame.evaluate(EXTRACT_QUESTION_JS) or {}
+        except Exception:
+            ext = {}
+        question = question or str(ext.get("question") or "")
+        for item in ext.get("options") or []:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            if text:
+                meta.append(item)
+                texts.append(text)
+        texts = merge_wrapped_options(texts)
+    if len(texts) < 2:
+        try:
+            parsed = parse_quiz_screen(frame.locator("body").inner_text(timeout=2500))
+        except Exception:
+            parsed = None
+        if parsed:
+            question, texts = parsed
+    texts = filter_quiz_options(merge_wrapped_options(texts))
+    return question, texts, meta
+
+
 def _try_answer_quiz(
     frame: Frame,
     materials: list[str],
@@ -660,9 +859,6 @@ def _try_answer_quiz(
     exclude: set[str] | None = None,
 ) -> str:
     if not getattr(cfg, "scorm_auto_answer", True):
-        return ""
-    data = _read_slide(frame)
-    if not data or data.get("kind") != "quiz":
         return ""
     try:
         text = frame.locator("body").inner_text(timeout=2000)
@@ -673,27 +869,56 @@ def _try_answer_quiz(
         logger.info("Closed the 'complete the question' message. Selecting the answer next.")
         return ""
 
-    question = str(data.get("question") or "")
-    texts = list(data.get("options") or [])
+    question, texts, meta = _collect_quiz_state(frame)
     if len(texts) < 2:
+        print("  quiz detected but options not readable yet", flush=True)
         return ""
     choice = pick_best_option(question, texts, materials, exclude)
     chosen_text = texts[choice]
-    if not _click_storyline_radio(frame, chosen_text):
+    print(f"  QUIZ Q: {question[:160]}", flush=True)
+    for idx, option in enumerate(texts[:6]):
+        mark = ">>" if idx == choice else "  "
+        print(f"    {mark} {option[:120]}", flush=True)
+
+    clicked = _click_storyline_radio(frame, chosen_text)
+    if not clicked:
+        clicked = _click_option(frame, choice, chosen_text)
+    if not clicked:
+        item = meta[choice] if choice < len(meta) else {}
+        try:
+            result = frame.evaluate(
+                CLICK_ANSWER_JS,
+                {"index": choice, "id": item.get("id", ""), "text": chosen_text},
+            )
+        except Exception:
+            result = {}
+        clicked = bool(result.get("clicked"))
+    if not clicked:
+        print("  could not select quiz option", flush=True)
         return ""
 
     logger.info("SCORM quiz Q: %s", question[:120])
     logger.info("SCORM picked: %s", chosen_text[:120])
-    frame.wait_for_timeout(500)
-    if not _click_submit(frame):
+    frame.wait_for_timeout(600)
+    submitted = _click_submit(frame)
+    if not submitted:
         try:
             submit = frame.evaluate(CLICK_SUBMIT_JS)
         except Exception:
             submit = {"clicked": False}
-        if not submit.get("clicked"):
-            return ""
+        submitted = bool(submit.get("clicked"))
+    if not submitted:
+        try:
+            frame.get_by_role("button", name=re.compile(r"submit", re.I)).first.click(timeout=2500)
+            submitted = True
+        except Exception:
+            submitted = False
+    if not submitted:
+        print("  could not find Submit on quiz", flush=True)
+        return ""
     logger.info("SCORM submitted answer")
-    frame.wait_for_timeout(800)
+    print("  quiz answer submitted", flush=True)
+    frame.wait_for_timeout(1200)
     return chosen_text
 
 
@@ -734,6 +959,14 @@ def _click_storyline_radio_coordinates(frame: Frame, index: int = 0) -> None:
         frame.page.mouse.click(x, y)
     except Exception:
         pass
+
+
+def _ordered_lesson_frames(page: Page) -> list[Frame]:
+    frames = lesson_frames(page)
+    primary = _primary_content_frame(frames)
+    if primary is None:
+        return frames
+    return [primary] + [item for item in frames if item is not primary]
 
 
 def _primary_content_frame(frames: list[Frame]) -> Frame | None:
@@ -777,6 +1010,50 @@ def _try_proceed_smart(frames: list[Frame]) -> str:
     )
     for frame in frames:
         before = _frame_fingerprint(frame)
+        for label, pattern in (
+            ("Continue", re.compile(r"^continue$", re.I)),
+            ("Next", re.compile(r"^next(\s*page)?\s*[›>»]?$", re.I)),
+            ("Keep going", re.compile(r"keep going!?", re.I)),
+            ("Skip to lesson", re.compile(r"skip to lesson", re.I)),
+            ("Start quiz", re.compile(r"start quiz", re.I)),
+            ("Start", re.compile(r"^(start|begin|proceed)$", re.I)),
+        ):
+            try:
+                hit = frame.get_by_text(pattern)
+                if hit.count() and hit.first.is_visible():
+                    hit.first.click(timeout=3000)
+                    frame.wait_for_timeout(1200)
+                    after = _frame_fingerprint(frame)
+                    if after != before:
+                        return label
+                    if label.lower() in {"keep going", "skip to lesson"}:
+                        frame.wait_for_timeout(2000)
+                        return label
+                    if label.lower() == "start quiz" and not _quiz_in_progress([frame]):
+                        frame.wait_for_timeout(2000)
+                        return label
+            except Exception:
+                pass
+        try:
+            any_fwd = frame.evaluate(ANY_FORWARD_JS)
+            if isinstance(any_fwd, dict) and any_fwd.get("label"):
+                fwd_label = str(any_fwd.get("label") or "")
+                if re.search(r"start quiz|take quiz", fwd_label, re.I) and _quiz_in_progress([frame]):
+                    pass
+                else:
+                    frame.wait_for_timeout(1600)
+                    if _frame_fingerprint(frame) != before:
+                        return fwd_label
+        except Exception:
+            pass
+        try:
+            clicked = frame.evaluate(SMART_CLICK_PROCEED_JS)
+            if isinstance(clicked, dict) and clicked.get("label"):
+                frame.wait_for_timeout(1400)
+                if _frame_fingerprint(frame) != before:
+                    return str(clicked.get("label"))
+        except Exception:
+            pass
         for pattern, label in patterns:
             try:
                 btn = frame.get_by_role("button", name=pattern)
@@ -916,6 +1193,15 @@ def _focus_lesson(page: Page) -> None:
                 pass
 
 
+def _media_complete(state: dict) -> bool:
+    if state.get("ended"):
+        return True
+    duration = state.get("duration")
+    if duration is None:
+        return False
+    return float(state.get("current") or 0) >= float(duration) - 0.5
+
+
 def _any_media_pending(page: Page, frames: list[Frame] | None = None) -> bool:
     scan = frames if frames else lesson_frames(page)
     for frame in scan:
@@ -924,15 +1210,14 @@ def _any_media_pending(page: Page, frames: list[Frame] | None = None) -> bool:
         except Exception:
             continue
         for state in states or []:
-            if state.get("ended"):
+            if _media_complete(state):
                 continue
-            duration = state.get("duration")
-            current = float(state.get("current") or 0)
             if not state.get("paused"):
                 return True
+            duration = state.get("duration")
             if duration is None:
                 return True
-            if current < float(duration) - 0.5:
+            if float(state.get("current") or 0) < float(duration) - 0.5:
                 return True
     return False
 
@@ -958,12 +1243,23 @@ def _click_audio_ui(frame: Frame) -> None:
         pass
 
 
-def _wait_media_in_frame(frame: Frame, cfg: Config, deadline: float) -> bool:
+def _proceed_visible(frames: list[Frame]) -> bool:
+    for frame in frames:
+        try:
+            point = frame.evaluate(SMART_PROCEED_JS)
+        except Exception:
+            continue
+        if isinstance(point, dict) and "x" in point:
+            return True
+    return False
+
+
+def _tick_media_in_frame(frame: Frame, cfg: Config) -> bool:
+    """Kick or poll media once per SCORM loop (do not block until the whole video ends)."""
     worked = False
     try:
         if frame.evaluate(PLAY_MEDIA_JS):
             worked = True
-            print("  playing narration audio…", flush=True)
     except Exception:
         pass
     _click_audio_ui(frame)
@@ -972,27 +1268,32 @@ def _wait_media_in_frame(frame: Frame, cfg: Config, deadline: float) -> bool:
     except Exception:
         return worked
     if not states:
-        return worked or _slide_audio_locked(frame)
+        return worked
+    if all(_media_complete(state) for state in states):
+        return False
+    poll_ms = int(float(cfg.video_poll_seconds) * 1000)
     for index, state in enumerate(states):
-        if state.get("ended"):
+        if _media_complete(state):
             continue
         worked = True
+        kind = (state.get("kind") or "media").lower()
         if state.get("paused"):
             _click_play(frame)
             try:
                 frame.evaluate(PLAY_JS, index)
             except Exception:
                 pass
+            print(f"  started {kind}…", flush=True)
+        elif kind == "video":
+            duration = state.get("duration")
+            current = float(state.get("current") or 0)
+            if duration:
+                print(f"  watching video {current:.0f}s / {float(duration):.0f}s", flush=True)
+            else:
+                print("  watching video…", flush=True)
         try:
-            finished, _detail = _play_one(frame, index, cfg)
+            frame.wait_for_timeout(poll_ms)
         except PlaywrightError as exc:
             if "closed" in str(exc).lower():
                 raise
-            break
-        if finished:
-            logger.info("SCORM media %s finished", index + 1)
-            print(f"  audio/video clip {index + 1} finished — checking for Next", flush=True)
-            frame.wait_for_timeout(500)
-        if time.time() > deadline:
-            break
     return worked

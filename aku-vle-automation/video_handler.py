@@ -44,6 +44,7 @@ LIST_JS = """
   const videos = [];
   collect(document, videos);
   return videos.map((video) => ({
+    kind: video.tagName ? video.tagName.toLowerCase() : "video",
     duration: Number.isFinite(video.duration) ? video.duration : null,
     current: video.currentTime || 0,
     paused: !!video.paused,

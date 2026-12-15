@@ -38,7 +38,7 @@ EXTRACT_QUESTION_JS = r"""
   if (!options.length) {
     const lines = bodyText.split("\n").map(clean).filter(Boolean);
     for (const line of lines) {
-      const numbered = line.match(/^(\d+)[\.\)]\s+(.{8,220})$/);
+      const numbered = line.match(/^(\d+)[\.\)]\s+(.{2,220})$/);
       if (numbered) {
         options.push({ index: options.length, id: "", text: numbered[2] });
       }
@@ -56,7 +56,7 @@ CLICK_ANSWER_JS = r"""
 (payload) => {
   const { index, id, text } = payload;
   const needle = (text || "").replace(/\s+/g, " ").trim();
-  if (needle.length > 8) {
+  if (needle.length >= 2) {
     const all = Array.from(document.querySelectorAll(
       '[role="radio"], [tabindex="0"], button, [role="button"], div, span, p, li, label'
     ));
@@ -142,6 +142,16 @@ _TOPIC_RULES: list[tuple[re.Pattern[str], re.Pattern[str], int]] = [
         re.compile(r"within 60|before incision|timing|protocol", re.I),
         35,
     ),
+    (
+        re.compile(r"mitigation.*adaptation|adaptation.*mitigation", re.I),
+        re.compile(r"equally", re.I),
+        70,
+    ),
+    (
+        re.compile(r"sustainability|climate change|carbon|renewable|reduce waste", re.I),
+        re.compile(r"reduce|reuse|recycle|conserve|efficien|renewable|commit", re.I),
+        25,
+    ),
 ]
 
 _BAD_OPTION = re.compile(
@@ -167,19 +177,34 @@ def parse_quiz_screen(text: str) -> tuple[str, list[str]] | None:
         return None
     # The left menu always says "Multiple Choice Question". A real question
     # screen also has a question mark and a Submit button.
-    has_question = "?" in text
     has_submit = bool(re.search(r"\bsubmit\b", lower))
-    if not (has_question and has_submit):
+    has_progress = bool(re.search(r"question\s*\d+\s*/\s*\d+", lower))
+    has_question = "?" in text or "_____" in text or bool(re.search(r"_{3,}", text))
+    if not has_submit:
+        return None
+    if not (has_question or has_progress):
         return None
 
     question = ""
     review = re.search(r"Let's Review\s*(.+?\?)", text, re.I | re.S)
     if review:
         question = re.sub(r"\s+", " ", review.group(1)).strip()
+    if not question and has_progress:
+        after = re.search(
+            r"question\s*\d+\s*/\s*\d+\s*([\s\S]{10,400}?)(?=\n\s*\d+[\.\)]|\n\s*submit|\n\s*\d+\.\s)",
+            text,
+            re.I,
+        )
+        if after:
+            question = re.sub(r"\s+", " ", after.group(1)).strip()
     if not question:
         generic = re.search(r"([A-Za-z][^\n?]{15,400}\?)", text, re.S)
         if generic:
             question = re.sub(r"\s+", " ", generic.group(1)).strip()
+    if not question:
+        blank = re.search(r"([^\n]{12,300}_{3,}[^\n]{3,80})", text)
+        if blank:
+            question = re.sub(r"\s+", " ", blank.group(1)).strip()
 
     numbered_lines = re.findall(r"(?m)^\s*\d+[\.\)]\s+(.+)\s*$", text)
     options = [line.strip() for line in numbered_lines if len(line.strip()) > 4]
@@ -245,21 +270,51 @@ READ_SLIDE_JS = r"""
   }
   const visibleText = unique.map((block) => block.text).join("\n");
   const submit = unique.find((block) => /^submit$/i.test(block.text));
-  const questionBlock = unique.find((block) => block.text.includes("?"));
-  let options = [];
-  if (submit && questionBlock) {
-    options = unique
-      .filter(
-        (block) =>
-          block.top > questionBlock.top + 2 &&
-          block.top < submit.top - 2 &&
-          block.text.length > 8 &&
-          !/^question$/i.test(block.text)
-      )
-      .map((block) => block.text);
+  const progress = unique.find((block) => /question\s*\d+\s*\/\s*\d+/i.test(block.text));
+  let questionBlock = unique.find(
+    (block) => block.text.includes("?") || /_{3,}/.test(block.text)
+  );
+  if (!questionBlock && progress && submit) {
+    const anchorTop = progress.top;
+    questionBlock = unique.find(
+      (block) =>
+        block.top > anchorTop + 1 &&
+        block.top < submit.top - 8 &&
+        block.text.length > 12 &&
+        !/^submit$/i.test(block.text) &&
+        !/^question\s*\d/i.test(block.text) &&
+        !/^\d+[\.\)]\s/.test(block.text)
+    );
   }
-  const hasLiveQuestion = Boolean(submit && questionBlock && options.length >= 2);
-  const incorrect = !hasLiveQuestion && /that is incorrect|please try again/i.test(visibleText);
+  const anchor = questionBlock || progress;
+  let options = [];
+  if (submit && anchor) {
+    const stripNum = (text) => text.replace(/^\d+[\.\)]\s*/, "").trim();
+    options = unique
+      .filter((block) => {
+        if (block.top <= anchor.top + 1 || block.top >= submit.top - 2) return false;
+        const t = stripNum(block.text);
+        if (t.length < 2 || t.length > 120) return false;
+        if (/^submit$|^question\s*\d|^exit activity$/i.test(t)) return false;
+        return true;
+      })
+      .map((block) => stripNum(block.text));
+    const seen = new Set();
+    options = options.filter((t) => {
+      const key = t.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+  const feedback = /incorrect|incorrectly selected|the correct answer|that(?:'s| is) not quite right|please try again|that is incorrect/i.test(
+    visibleText
+  );
+  let hasLiveQuestion = Boolean(submit && anchor && options.length >= 2);
+  if (feedback) {
+    hasLiveQuestion = false;
+  }
+  const incorrect = feedback || /that is incorrect|please try again/i.test(visibleText);
   const correct =
     !hasLiveQuestion && /that(?:'s| is) right|selected the correct response/i.test(visibleText);
   let kind = "other";
@@ -273,6 +328,24 @@ READ_SLIDE_JS = r"""
   };
 }
 """
+
+
+_FEEDBACK_OPTION = re.compile(
+    r"incorrectly selected|^incorrect$|not quite right|try again|correct response|that's not|the correct answer",
+    re.I,
+)
+
+
+def filter_quiz_options(options: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for option in options:
+        text = (option or "").strip()
+        if len(text) < 2:
+            continue
+        if _FEEDBACK_OPTION.search(text):
+            continue
+        cleaned.append(text)
+    return cleaned
 
 
 def merge_wrapped_options(options: list[str]) -> list[str]:
@@ -300,7 +373,7 @@ FIND_RADIO_JS = r"""
     return { dismissed: true };
   }
   const want = String(needle || "").replace(/\s+/g, " ").trim().toLowerCase();
-  if (want.length < 6) return null;
+  if (want.length < 2) return null;
   let best = null;
   let bestArea = Infinity;
   for (const el of document.querySelectorAll("label, p, span, div, li")) {
@@ -374,6 +447,16 @@ def _score_option(question_l: str, option: str, passages: str) -> int:
         score += 12
     if _BAD_OPTION.search(option_l):
         score -= 50
+    if "climate change" in question_l or question_l.strip().startswith("climate change"):
+        if re.search(r"long[- ]term|average.{0,12}climate", option_l):
+            score += 55
+        if re.search(r"weather|short[- ]term|on a certain day", option_l):
+            score -= 45
+    if re.search(r"\ball of the above\b|\ball the above\b|\bboth of the above\b", option_l):
+        score += 35
+    if re.search(r"\btrue\b", option_l) and re.search(r"not true|false", question_l):
+        if "not true" in option_l or "false" in option_l:
+            score += 20
 
     # Penalise careless options on consent questions.
     if "consent" in question_l or "unconscious" in question_l:
