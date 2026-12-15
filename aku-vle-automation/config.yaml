@@ -1,0 +1,72 @@
+# Settings for the AKU VLE assistant.
+# Change values here. You do not need to edit Python files.
+# Never put your password in this file.
+
+base_url: https://vle.aku.edu
+
+# false opens a visible Chrome window so you can log in.
+# Leave this false. Manual login does not work in headless mode.
+headless: false
+
+# Use the Google Chrome installed on this Mac.
+# Playwright's bundled Chromium was reset by the VLE network.
+browser_channel: chrome
+
+navigation_timeout_ms: 45000
+action_timeout_ms: 15000
+login_timeout_minutes: 15
+
+# How often the video player is checked while a video plays at normal speed.
+video_poll_seconds: 2
+max_video_hours: 4
+
+# Ask before each course so a long run does not start by surprise.
+confirm_each_course: false
+
+retries: 2
+max_pdf_mb: 25
+
+# Saved reading text used only to show you related passages during a quiz.
+material_excerpt_chars: 20000
+
+# SCORM lessons (IPSG Training): auto-click Next / Continue without terminal prompts.
+scorm_auto_clicks: true
+scorm_auto_answer: true
+scorm_step_seconds: 0.7
+
+# Courses to check. A key is the Moodle enrolment key, used only to enrol.
+# Courses with no url are found by search. Work starts on the ones still at 0%.
+tracked_courses:
+  - name: GOP
+    url: https://vle.aku.edu/course/view.php?id=4069
+    search: GOP
+    key: Gp12345
+  - name: PSA
+    search: Personal Security Awareness
+    key: Welcome26
+  - name: Workplace Harassment
+    search: Workplace Harassment
+  - name: IPSG 4
+    url: https://vle.aku.edu/course/view.php?id=9218
+    search: IPSG 4
+  - name: Anti-Fraud
+    url: https://vle.aku.edu/course/view.php?id=8064
+    search: Anti-Fraud
+  - name: Fire Safety
+    url: https://vle.aku.edu/course/view.php?id=9317
+    search: Fire Safety
+    key: Firesafety
+  - name: Environmental Sustainability
+    search: AKU Sustainability Training
+  - name: BICC
+    url: https://vle.aku.edu/course/view.php?id=9324
+    search: BICC
+    key: BICC2628
+  - name: FMS
+    url: https://vle.aku.edu/course/view.php?id=9098
+    search: FMS
+    key: Welcome2026
+  - name: Safe Disclosure
+    search: Safe Disclosure Policy Awareness
+  - name: FAHM
+    search: FAHM Code of Conduct
